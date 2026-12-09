@@ -52,6 +52,11 @@
     <PackageReference Include="YamlDotNet" Version="18.1.0" />
   </ItemGroup>
 
+  <ItemGroup Label="D-ID avatar bridge for the Teams tile">
+    <None Update="avatar-bridge\aria_avatar_bridge.py;avatar-bridge\requirements.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup Label="Built-in skills and profiles">
     <None Include="skills\**\*.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

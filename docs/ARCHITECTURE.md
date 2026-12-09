@@ -127,6 +127,30 @@ said everything it generated — including the several seconds the meeting never
 refer back to it. The pacer is the only component that knows the true played duration, which is
 why it owns that number.
 
+### The avatar path (optional)
+
+When a D-ID key and an Expressive agent are configured, the bot's video tile is Aria's D-ID
+avatar rather than the rendered dashboard. D-ID streams Expressive agents only through LiveKit,
+which has no .NET client, so a small Python helper (`src/RtBot/avatar-bridge`) joins the room and
+relays decoded NV12 frames and 16 kHz PCM to the bot over stdin and stdout. The D-ID key stays
+in the bot. The helper receives only the session's short-lived LiveKit token.
+
+```mermaid
+flowchart LR
+    VL[Voice Live] -- "reply transcript" --> R[AvatarSpeechRouter]
+    VL -- "reply audio (held)" --> R
+    R -- "did.speak per sentence" --> H[avatar bridge<br/>Python + LiveKit]
+    H <--> D[D-ID Expressive agent]
+    H -- "NV12 frames" --> T[VideoTilePump] --> MP[Media platform]
+    H -- "16 kHz PCM" --> PACE[OutboundAudioPacer] --> MP
+    R -. "fallback: held audio" .-> PACE
+```
+
+Lip sync comes from D-ID speaking the words itself in a matched Microsoft voice, so the meeting
+hears D-ID's audio and Voice Live's is held back as the fallback. Barge-in sends `did.interrupt`
+alongside the existing flush and truncate. Anything that fails returns the call to the rendered
+tile and Voice Live's voice.
+
 ---
 
 ## Identity and permissions

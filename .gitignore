@@ -35,3 +35,6 @@ meeting-link.txt
 /Screen Recording*.mp4
 
 .playwright-mcp/
+
+# Python avatar bridge
+__pycache__/

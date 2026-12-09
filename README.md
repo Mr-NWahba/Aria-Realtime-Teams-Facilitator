@@ -292,7 +292,11 @@ sequenceDiagram
 | `Voice/VoiceLiveBridge.cs` | The Voice Live session. Configuration, reconnect with notes re-seeding, name and follow-up gating, per-response briefing, barge-in truncation, tool dispatch. |
 | `Media/OutboundAudioPacer.cs` | Owns the playback clock: one 640-byte frame every 20 ms, three frames of lookahead, click-free flush, true played duration for truncation. |
 | `Media/FacilitatorTileRenderer.cs` | Draws the video tile with GDI+ and converts it to NV12 (BT.601). |
-| `Media/VideoTilePump.cs` | Streams the tile at 15 fps in the format Teams prefers, only while the video is being viewed. |
+| `Media/VideoTilePump.cs` | Streams the tile at 15 fps in the format Teams prefers, only while the video is being viewed. Sends the D-ID avatar's frames instead whenever they are fresh. |
+| `Media/DidAvatarSession.cs` | Aria's D-ID face in a call: creates the Agents Streams V2 session, runs the avatar bridge, reconnects, falls back. |
+| `Media/Nv12Scaler.cs` | Fits avatar frames of any size into the tile without distorting them. |
+| `Voice/AvatarSpeechRouter.cs` | Sends each reply to the face sentence by sentence and holds Voice Live's audio as the fallback. |
+| `avatar-bridge/aria_avatar_bridge.py` | Python helper that joins D-ID's LiveKit room and relays video, audio and speak/interrupt commands. |
 | `Facilitator/MeetingAgendaLoader.cs` | Finds the meeting in the agent account's calendar and extracts the agenda and timeboxes from the invite. |
 | `Facilitator/SkillLibrary.cs`, `MeetingSkill.cs` | Loads profiles and `SKILL.md` files (built-in and custom), selects skills per meeting, and renders them into instructions. |
 | `Facilitator/MeetingContext.cs` | The meeting's durable state: transcript turns, participants and attendees, talk time, notes, briefing renderer. |
@@ -534,6 +538,12 @@ All settings are under `RtBot` in [`appsettings.json`](src/RtBot/appsettings.jso
 | `Avatar:ApiKeyFile` | `C:\rtbot\state\did.secret` | DPAPI-encrypted D-ID Basic API key used to mint 1-hour domain-scoped client keys. |
 | `Avatar:VoiceId` | `en-GB-AdaMultilingualNeural` | Azure neural voice matched to Aria's Ada HD call persona for D-ID WebRTC video. |
 | `Avatar:CompanionAppUrl` | | Optional Copilot Managed Runtime App Player URL (`https://play.managedapps.cloud.microsoft/apps/<appId>`). |
+| `Avatar:AgentId` | | D-ID agent (`agt_...`). Empty uses the one the companion console created, saved as `did-agent.id` beside the key. Must be an **Expressive** agent for the Teams tile. |
+| `Avatar:TeamsTile` | `true` | Show the D-ID avatar as Aria's video tile in Teams, speaking her replies. Off, or no key, keeps the rendered facilitator tile. |
+| `Avatar:PythonPath` | `python` | Python 3.9+ on the host with the `livekit` package (`scripts/Install-AvatarBridge.ps1`). |
+| `Avatar:BridgeScript` | | Path to `aria_avatar_bridge.py`. Empty uses the copy published beside the bot (`avatar-bridge\`). |
+| `Avatar:TeamsSpeakTimeoutSeconds` | `8` | If the avatar has not started speaking this long after a reply is handed over, Aria falls back to Voice Live's voice and the rendered tile. |
+| `Avatar:TeamsMaxRestarts` | `3` | Reconnect attempts per call (after 5, 15 and 45 s) before the rendered tile stays for the rest of the call. |
 | `Observability:EnableAgent365` | `false` | Agent 365 export. |
 | `Observability:ApplicationInsightsConnectionString` | | Optional second sink. |
 
@@ -561,6 +571,40 @@ cd ../..
 ```
 
 When no D-ID key is present, `PresenceStage` runs the zero-cost **60fps GSAP SVG Radial Voice Aura** automatically. When `did.secret` is configured on the host, `POST /api/avatar/session` mints a short-lived (`3600 s`), origin-locked D-ID `client_key` (never exposing your Basic API key to the browser) and streams lip-synced WebRTC video in `en-GB-AdaMultilingualNeural`.
+
+### Aria's D-ID face on the Teams tile
+
+With the same key on the host, Aria's video tile in the meeting itself becomes her lip-synced D-ID avatar, speaking her replies, instead of the rendered facilitator dashboard.
+
+```powershell
+./scripts/Set-DidAvatarKey.ps1          # once: the D-ID key, DPAPI-encrypted on the host
+./scripts/Publish-ToHost.ps1            # ships the bot and src/RtBot/avatar-bridge
+./scripts/Install-AvatarBridge.ps1      # once: checks Python 3.9+ on the VM, installs livekit
+```
+
+How it works, per call:
+
+1. `DidAvatarSession` creates a D-ID **Agents Streams V2** session (`POST /v2/agents/{id}/sessions`) on the host. The Basic key never leaves the bot process.
+2. It starts `avatar-bridge/aria_avatar_bridge.py` and hands it only the session's short-lived LiveKit URL and token, over stdin. The helper joins the room and returns NV12 video and 16 kHz PCM over stdout.
+3. `VideoTilePump` sends the avatar frames, fitted to 1280x720 or 640x360 on the avatar's own background, whenever they are fresh. Any gap shows the rendered tile again, frame by frame.
+4. `AvatarSpeechRouter` hands Voice Live's reply transcript to D-ID sentence by sentence (`did.speak`), so the first sentence starts while the rest is still being written. D-ID speaks it in `Avatar:VoiceId` with matching lips, and that audio goes to the meeting through the same 20 ms pacer. Voice Live's own audio is held back, not played.
+5. Barge-in still works: speech from the room sends `did.interrupt`, flushes the pacer and truncates the model's turn as before.
+
+Fallback is automatic. No key, no Expressive agent, no Python, or a helper that fails to connect means the rendered tile and Voice Live's voice, exactly as without the avatar. If the avatar fails before it has said anything of a reply, the held Voice Live audio plays instead, so no answer is lost. `GET /api/avatar/status?callId=<id>` reports `teamsTile` as `off`, `starting`, `live` or `fallback`.
+
+Trade-offs to know:
+
+- **Voice.** Aria sounds like `en-GB-AdaMultilingualNeural` (D-ID's Microsoft voice), not the DragonHD voice, while the avatar is live.
+- **Delay.** D-ID has to render each sentence before she starts, which adds roughly one to two seconds to the start of each reply.
+- **Cost.** D-ID bills streaming by the minute (about $0.35 to $0.45 a minute on its API plans at the time of writing, check your plan). The session stays open for the whole call. D-ID does not document whether connected but silent time is billed.
+- **Voice Live still produces audio** for each reply (held as the fallback), so its cost does not change.
+
+First live test (not yet exercised against D-ID or a real meeting):
+
+- The agent behind `did-agent.id` (or `Avatar:AgentId`) must be **Expressive**. The console falls back to creating a Clip agent on plans without Expressive avatars, and a Clip agent cannot stream through LiveKit, so the tile stays rendered and the log says so.
+- Ask Aria a two- or three-sentence question. All sentences should be spoken. If only the first is, D-ID's `stream-video/done` events are not arriving as data packets and the helper's queue needs adjusting.
+- Talk over her mid-answer. She should stop within a fraction of a second, mouth included.
+- Stop the helper (end `python.exe` on the VM) mid-call. The tile should return to the dashboard and her voice to DragonHD within about ten seconds, and the avatar should come back after the restart delay.
 
 ---
 
@@ -610,7 +654,7 @@ src/RtBot/                 the real-time Teams calling & media service
   skills/                  built-in SKILL.md files and profiles/
 tools/RtBot.Verify/        CLI checks for Voice Live, transcription pairings and Work IQ
 infra/main.bicep           Azure infrastructure
-scripts/                   host setup, deploy, Work IQ sign-in, D-ID key encryption, operator CLI
+scripts/                   host setup, deploy, Work IQ sign-in, D-ID key encryption, avatar bridge install, operator CLI
 teams-app/                 Teams app manifest template and icons
 docs/ARCHITECTURE.md       decision record and audio-path detail
 ```

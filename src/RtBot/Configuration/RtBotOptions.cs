@@ -321,4 +321,22 @@ public sealed class AvatarOptions
 
     /// <summary>Explicit origins allowed when minting short-lived D-ID client keys.</summary>
     public string[] AllowedDomains { get; set; } = [];
+
+    /// <summary>
+    /// Show the D-ID avatar as the bot's video tile in Teams, speaking Aria's replies. Needs the
+    /// D-ID key, an Expressive agent and the Python avatar bridge. Falls back to the rendered tile.
+    /// </summary>
+    public bool TeamsTile { get; set; } = true;
+
+    /// <summary>Python 3.9+ with the <c>livekit</c> package, used to run the avatar bridge.</summary>
+    public string PythonPath { get; set; } = "python";
+
+    /// <summary>Path to <c>aria_avatar_bridge.py</c>. Empty means the copy published beside the bot.</summary>
+    public string BridgeScript { get; set; } = string.Empty;
+
+    /// <summary>If the avatar has not started speaking this long after text is sent, fall back for the call.</summary>
+    public int TeamsSpeakTimeoutSeconds { get; set; } = 8;
+
+    /// <summary>Times a failed avatar is reconnected during one call before the rendered tile stays (0 to 3).</summary>
+    public int TeamsMaxRestarts { get; set; } = 3;
 }

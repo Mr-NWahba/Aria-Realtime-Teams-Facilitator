@@ -49,6 +49,7 @@ public sealed class CallHandler : IMeetingActions, IDisposable
 
     private OutboundAudioPacer? _pacer;
     private VideoTilePump? _tile;
+    private readonly DidAvatarSession? _avatar;
     private VisualCapture? _visual;
     private string? _caption;
     private DateTimeOffset? _captionAt;
@@ -86,7 +87,8 @@ public sealed class CallHandler : IMeetingActions, IDisposable
         SkillLibrary skills,
         RtBotOptions options,
         string? joinUrl,
-        ILogger logger)
+        ILogger logger,
+        DidAvatarSession? avatar = null)
     {
         _call = call;
         _bridge = bridge;
@@ -101,6 +103,7 @@ public sealed class CallHandler : IMeetingActions, IDisposable
         _facilitator = options.Facilitator;
         _joinUrl = joinUrl;
         _logger = logger;
+        _avatar = avatar;
 
         Meeting = new MeetingContext(call.Id, call.Resource?.ChatInfo?.ThreadId, options.AzureAd.TenantId)
         {
@@ -176,6 +179,9 @@ public sealed class CallHandler : IMeetingActions, IDisposable
     /// <summary>The live video tile, when the call has a video socket.</summary>
     public VideoTilePump? Tile => _tile;
 
+    /// <summary>The D-ID avatar shown on the tile, when this host has one configured.</summary>
+    public DidAvatarSession? Avatar => _avatar;
+
     /// <summary>Whether the agent's spoken greeting and chat notice have gone out.</summary>
     public bool NoticeGiven => _noticeGiven;
 
@@ -225,8 +231,17 @@ public sealed class CallHandler : IMeetingActions, IDisposable
 
         if (_call.GetLocalMediaSession().VideoSockets?.FirstOrDefault() is { } videoSocket)
         {
-            _tile = new VideoTilePump(videoSocket, BuildTileState, _logger);
+            // The avatar replaces the rendered tile only while its video is arriving; any gap
+            // shows the facilitator tile again, frame by frame.
+            _tile = new VideoTilePump(videoSocket, BuildTileState, _logger, _avatar is null ? null : _avatar.TryGetFrame);
             _tile.Start();
+        }
+
+        if (_avatar is not null)
+        {
+            _avatar.Attach(_pacer);
+            _bridge.Face = _avatar;
+            _avatar.Start();
         }
 
         ILocalMediaSession media = _call.GetLocalMediaSession();
@@ -1283,6 +1298,11 @@ public sealed class CallHandler : IMeetingActions, IDisposable
                 if (_tile is not null)
                 {
                     await _tile.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (_avatar is not null)
+                {
+                    await _avatar.DisposeAsync().ConfigureAwait(false);
                 }
 
                 _visual?.Dispose();

@@ -220,7 +220,11 @@ public sealed class TeamsCallingService : IAsyncDisposable
                 _services.GetRequiredService<SkillLibrary>(),
                 _options,
                 joinUrl,
-                _services.GetRequiredService<ILoggerFactory>().CreateLogger($"Call:{call.Id}"));
+                _services.GetRequiredService<ILoggerFactory>().CreateLogger($"Call:{call.Id}"),
+                DidAvatarSession.TryCreate(
+                    _options.Avatar,
+                    _services.GetRequiredService<IHttpClientFactory>(),
+                    _services.GetRequiredService<ILoggerFactory>().CreateLogger($"Avatar:{call.Id}")));
 
             if (!_handlers.TryAdd(call.Id, handler))
             {

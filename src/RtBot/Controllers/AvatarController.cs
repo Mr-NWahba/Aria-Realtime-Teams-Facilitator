@@ -67,9 +67,13 @@ public sealed class AvatarController : ControllerBase
         }
 
         string? apiKey = ResolveApiKey();
+        CallHandler? call = callId is not null && _calling.TryGetHandler(callId, out CallHandler? h) ? h : null;
         return Ok(new
         {
             configured = !string.IsNullOrWhiteSpace(apiKey),
+            // What the Teams tile is showing for this call: off (rendered tile only), starting, live or fallback.
+            teamsTile = call is null ? null : call.Avatar?.State ?? "off",
+            teamsAvatarFrames = call?.Tile?.AvatarFramesSent,
             agentId = ResolveSavedAgentId(),
             voiceId = _avatar.VoiceId,
             callVoice = _voice.VoiceName,

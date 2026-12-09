@@ -38,6 +38,7 @@ public sealed class VoiceLiveBridge : IAsyncDisposable
     private Func<string>? _currentSpeaker;
     private VoiceLiveSession? _session;
     private OutboundAudioPacer? _pacer;
+    private AvatarSpeechRouter? _avatar;
     private Task? _receiveLoop;
     private int _pendingToolOutputs;
     private int _toolsInFlight;
@@ -69,8 +70,14 @@ public sealed class VoiceLiveBridge : IAsyncDisposable
     /// <summary>Raised once when the voice session cannot be re-established.</summary>
     public event Func<Task>? SessionLost;
 
-    /// <summary>True while the agent has audio queued or playing.</summary>
-    public bool IsAgentSpeaking => _pacer?.IsSpeaking == true;
+    /// <summary>
+    /// Optional talking face (the D-ID avatar on the Teams tile). When it is live, replies are
+    /// spoken by the face and Voice Live's audio is held back as the fallback. Set before <see cref="StartAsync"/>.
+    /// </summary>
+    public IAvatarFace? Face { get; set; }
+
+    /// <summary>True while the agent has audio queued or playing, or the face is still saying a reply.</summary>
+    public bool IsAgentSpeaking => _pacer?.IsSpeaking == true || _avatar?.IsBusy == true;
 
     // A lost response.done (dropped socket, server error) must not silence the agent for the rest of the call.
     private bool IsResponding => _responseActive && DateTimeOffset.UtcNow - _responseStartedAt < TimeSpan.FromSeconds(45);
@@ -93,6 +100,11 @@ public sealed class VoiceLiveBridge : IAsyncDisposable
     public async Task StartAsync(OutboundAudioPacer pacer, CancellationToken cancellationToken)
     {
         _pacer = pacer;
+        if (Face is not null)
+        {
+            _avatar = new AvatarSpeechRouter(Face, pacer, _logger);
+        }
+
         await OpenSessionAsync(cancellationToken).ConfigureAwait(false);
         _receiveLoop = Task.Run(() => RunSessionLoopAsync(_cts.Token), CancellationToken.None);
     }
@@ -447,7 +459,19 @@ public sealed class VoiceLiveBridge : IAsyncDisposable
         switch (update)
         {
             case SessionUpdateResponseAudioDelta audio:
-                _pacer?.Enqueue(audio.ItemId, audio.Delta.ToArray());
+                if (_avatar is not null)
+                {
+                    _avatar.OnAudio(audio.ItemId, audio.Delta.ToArray());
+                }
+                else
+                {
+                    _pacer?.Enqueue(audio.ItemId, audio.Delta.ToArray());
+                }
+
+                break;
+
+            case SessionUpdateResponseAudioTranscriptDelta words:
+                _avatar?.OnTranscriptDelta(words.ItemId, words.Delta);
                 break;
 
             case SessionUpdateInputAudioBufferSpeechStarted started:
@@ -470,6 +494,7 @@ public sealed class VoiceLiveBridge : IAsyncDisposable
                 break;
 
             case SessionUpdateResponseAudioTranscriptDone said when !string.IsNullOrWhiteSpace(said.Transcript):
+                _avatar?.OnTranscriptDone(said.ItemId);
                 _lastAgentReplyAt = DateTimeOffset.UtcNow;
                 _meeting?.AddTurn(new TranscriptTurn(DateTimeOffset.UtcNow, _options.AgentName, said.Transcript, IsAgent: true));
                 if (AgentSpoke is not null)
@@ -624,12 +649,18 @@ public sealed class VoiceLiveBridge : IAsyncDisposable
 
     private async Task HandleBargeInAsync(VoiceLiveSession session, CancellationToken cancellationToken)
     {
-        if (_pacer is null || !_pacer.IsSpeaking)
+        if (_pacer is null || !IsAgentSpeaking)
         {
             return;
         }
 
+        // The face may still be preparing a reply the meeting has not heard yet; stop it too.
+        TimeSpan? faceLimit = _avatar?.OnBargeIn();
         BargeInResult cut = _pacer.Flush();
+        if (faceLimit is { } limit && cut.PlayedDuration > limit)
+        {
+            cut = cut with { PlayedDuration = limit };
+        }
 
         try
         {

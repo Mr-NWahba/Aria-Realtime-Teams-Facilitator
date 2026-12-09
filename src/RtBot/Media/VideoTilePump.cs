@@ -16,6 +16,7 @@ public sealed class VideoTilePump : IAsyncDisposable
     private readonly IVideoSocket _socket;
     private readonly Func<TileState> _state;
     private readonly ILogger _logger;
+    private readonly Func<int, int, byte[]?>? _avatarFrame;
     private readonly CancellationTokenSource _cts = new();
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
 
@@ -24,6 +25,7 @@ public sealed class VideoTilePump : IAsyncDisposable
     private VideoFormat _format = VideoFormat.NV12_1280x720_15Fps;
     private FacilitatorTileRenderer? _renderer;
     private long _framesSent;
+    private long _avatarFramesSent;
     private byte[]? _lastPng;
     private DateTimeOffset _lastFailureLog = DateTimeOffset.MinValue;
     private byte[]? _lastFrame;
@@ -31,12 +33,20 @@ public sealed class VideoTilePump : IAsyncDisposable
     private double _renderMsTotal;
     private double _renderMsMax;
 
-    public VideoTilePump(IVideoSocket socket, Func<TileState> state, ILogger logger)
+    /// <param name="avatarFrame">
+    /// Optional live avatar: given the tile size, returns an NV12 frame to send instead of the
+    /// rendered tile, or null to fall back to the rendered tile for this frame.
+    /// </param>
+    public VideoTilePump(IVideoSocket socket, Func<TileState> state, ILogger logger, Func<int, int, byte[]?>? avatarFrame = null)
     {
         _socket = socket;
         _state = state;
         _logger = logger;
+        _avatarFrame = avatarFrame;
     }
+
+    /// <summary>Frames sent from the D-ID avatar rather than the rendered tile.</summary>
+    public long AvatarFramesSent => Interlocked.Read(ref _avatarFramesSent);
 
     public static VideoFormat[] SupportedFormats { get; } =
     [
@@ -117,6 +127,17 @@ public sealed class VideoTilePump : IAsyncDisposable
                         _lastFrame = null;
                     }
 
+                    byte[]? face = _avatarFrame?.Invoke(format.Width, format.Height);
+                    if (face is not null)
+                    {
+                        // A talking face needs every frame. The rendered tile is redrawn from
+                        // scratch when the avatar drops out, so a stale dashboard never flashes up.
+                        _lastFrame = null;
+                        SendFrame(face, format);
+                        Interlocked.Increment(ref _avatarFramesSent);
+                        continue;
+                    }
+
                     // The content changes slowly and only the orb animates, so render at 7.5 fps
                     // and resend the previous frame in between: half the CPU, same 15 fps stream.
                     if (_lastFrame is null || (tick++ & 1) == 0)
@@ -134,20 +155,7 @@ public sealed class VideoTilePump : IAsyncDisposable
                         }
                     }
 
-                    UnmanagedVideoSendBuffer buffer = UnmanagedVideoSendBuffer.Create(
-                        _lastFrame, format.Width * format.Height * 3 / 2, format.Width, format, MediaPlatform.GetCurrentTimestamp());
-
-                    try
-                    {
-                        _socket.Send(buffer);
-                    }
-                    catch
-                    {
-                        buffer.Dispose();
-                        throw;
-                    }
-
-                    Interlocked.Increment(ref _framesSent);
+                    SendFrame(_lastFrame, format);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -164,6 +172,24 @@ public sealed class VideoTilePump : IAsyncDisposable
         {
             // Normal shutdown.
         }
+    }
+
+    private void SendFrame(byte[] nv12, VideoFormat format)
+    {
+        UnmanagedVideoSendBuffer buffer = UnmanagedVideoSendBuffer.Create(
+            nv12, format.Width * format.Height * 3 / 2, format.Width, format, MediaPlatform.GetCurrentTimestamp());
+
+        try
+        {
+            _socket.Send(buffer);
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+
+        Interlocked.Increment(ref _framesSent);
     }
 
     public async ValueTask DisposeAsync()
